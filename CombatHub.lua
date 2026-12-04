@@ -7,7 +7,7 @@
 CombatHub = CombatHub or {}
 local CH = CombatHub
 
-CH.VERSION = "1.1.0"
+CH.VERSION = "1.1.1"
 
 -------------------------------------------------------------------------
 -- Mod Detection (refreshed on PLAYER_LOGIN)
@@ -39,6 +39,10 @@ local MAX_GUID_CACHE = 800
 local guidUnitCache = {}
 local petOwnerCache = {}
 local rosterCacheCount = 0
+
+local guardianOwnerCache = {}
+local guardianOwnerCount = 0
+local MAX_GUARDIAN_CACHE = 400
 
 local spellCache = {}
 local spellCacheCount = 0
@@ -167,19 +171,70 @@ function CH:GetUnitToken(guid)
     return guidUnitCache[guid]
 end
 
+local OWNER_UNIT_FIELDS = { "summonedBy", "createdBy", "charmedBy" }
+
+local function IsNonZeroGuid(g)
+    return type(g) == "string" and g ~= "" and g ~= "0x0000000000000000"
+end
+
 function CH:GetOwnerGUID(petGuid)
-    if not petGuid or petGuid == "" then return nil end
-    return petOwnerCache[petGuid]
+    if not IsNonZeroGuid(petGuid) then return nil end
+    local owner = petOwnerCache[petGuid]
+    if owner then return owner end
+
+    local cached = guardianOwnerCache[petGuid]
+    if cached ~= nil then
+        if cached == false then return nil end
+        return cached
+    end
+
+    if CH.mods.nampower and type(GetUnitGUID) == "function" then
+        local ok, oguid = pcall(GetUnitGUID, petGuid .. "owner")
+        if ok and IsNonZeroGuid(oguid) then
+            owner = oguid
+        end
+    end
+    if not owner and CH.mods.superwow and type(UnitExists) == "function" then
+        local ok, exists, oguid = pcall(UnitExists, petGuid .. "owner")
+        if ok and exists and IsNonZeroGuid(oguid) then
+            owner = oguid
+        end
+    end
+    if not owner and CH.mods.nampower and type(GetUnitField) == "function" then
+        local i
+        for i = 1, 3 do
+            local ok, oguid = pcall(GetUnitField, petGuid, OWNER_UNIT_FIELDS[i])
+            if ok and IsNonZeroGuid(oguid) then
+                owner = oguid
+                break
+            end
+        end
+    end
+
+    if guardianOwnerCount >= MAX_GUARDIAN_CACHE then
+        guardianOwnerCache = {}
+        guardianOwnerCount = 0
+    end
+    guardianOwnerCache[petGuid] = owner or false
+    guardianOwnerCount = guardianOwnerCount + 1
+    return owner
 end
 
 function CH:ResolveUnitName(guid)
     if not guid or guid == "" then return nil end
     local cached = guidNameCache[guid]
     if cached then return cached end
-    if not CH.mods.superwow and not CH.mods.nampower then return nil end
 
-    local ok, name = pcall(UnitName, guid)
-    if ok and name and name ~= "" and name ~= "Unknown" then
+    local name
+    if CH.mods.superwow or CH.mods.nampower then
+        local ok, n = pcall(UnitName, guid)
+        if ok then name = n end
+    end
+    if (not name or name == "" or name == "Unknown" or name == UNKNOWNOBJECT) and CH.mods.classicapi and type(UnitNameFromGUID) == "function" then
+        local ok, n = pcall(UnitNameFromGUID, guid)
+        if ok then name = n end
+    end
+    if name and name ~= "" and name ~= "Unknown" and name ~= UNKNOWNOBJECT then
         if guidNameCount >= MAX_GUID_CACHE then
             guidNameCache = {}
             guidNameCount = 0
@@ -237,6 +292,8 @@ function CH:ClearCaches()
     guidUnitCache = {}
     petOwnerCache = {}
     rosterCacheCount = 0
+    guardianOwnerCache = {}
+    guardianOwnerCount = 0
     spellCache = {}
     spellCacheCount = 0
     self:RefreshRosterCache()
@@ -320,6 +377,14 @@ local function MatchesSelfFilter(filter, ev, a1, a2, a3, a4)
         if g1 == me or g2 == me then return true end
         local pet = petGUID
         if pet and (g1 == pet or g2 == pet) then return true end
+        return false
+    elseif filter == "self_pet_or_guardian" then
+        if g1 == me or g2 == me then return true end
+        local pet = petGUID
+        if pet and (g1 == pet or g2 == pet) then return true end
+        if (g1 and CH:GetOwnerGUID(g1) == me) or (g2 and CH:GetOwnerGUID(g2) == me) then
+            return true
+        end
         return false
     end
     return true
