@@ -7,7 +7,7 @@
 CombatHub = CombatHub or {}
 local CH = CombatHub
 
-CH.VERSION = "1.1.1"
+CH.VERSION = "1.4.0"
 
 -------------------------------------------------------------------------
 -- Mod Detection (refreshed on PLAYER_LOGIN)
@@ -42,7 +42,10 @@ local rosterCacheCount = 0
 
 local guardianOwnerCache = {}
 local guardianOwnerCount = 0
+local guardianNegTime = {}
+local guardianNegCount = 0
 local MAX_GUARDIAN_CACHE = 400
+local NEG_GUARDIAN_TTL = 2.0
 
 local spellCache = {}
 local spellCacheCount = 0
@@ -64,11 +67,23 @@ local function ReadUnitGUID(unit)
     return nil
 end
 
+local function WipeTable(t)
+    if not t then return end
+    if type(table.wipe) == "function" then
+        table.wipe(t)
+        return
+    end
+    local k
+    for k in pairs(t) do
+        t[k] = nil
+    end
+end
+
 local function StoreGuidName(guid, name)
-    if not guid or guid == "" or not name or name == "" or name == "Unknown" then return end
+    if not guid or guid == "" or not name or name == "" or name == "Unknown" or name == UNKNOWNOBJECT then return end
     if not guidNameCache[guid] then
         if guidNameCount >= MAX_GUID_CACHE then
-            guidNameCache = {}
+            WipeTable(guidNameCache)
             guidNameCount = 0
         end
         guidNameCount = guidNameCount + 1
@@ -82,7 +97,9 @@ local function CacheRosterUnit(unit, ownerGuid)
     if not guidUnitCache[g] then
         rosterCacheCount = rosterCacheCount + 1
     end
-    guidUnitCache[g] = unit
+    if not (g == playerGUID and guidUnitCache[g] == "player") and not (g == petGUID and guidUnitCache[g] == "pet") then
+        guidUnitCache[g] = unit
+    end
     if ownerGuid then
         petOwnerCache[g] = ownerGuid
     end
@@ -124,8 +141,8 @@ function CH:RefreshSelfGUIDs()
 end
 
 function CH:RefreshRosterCache()
-    guidUnitCache = {}
-    petOwnerCache = {}
+    WipeTable(guidUnitCache)
+    WipeTable(petOwnerCache)
     rosterCacheCount = 0
 
     self:RefreshSelfGUIDs()
@@ -177,18 +194,40 @@ local function IsNonZeroGuid(g)
     return type(g) == "string" and g ~= "" and g ~= "0x0000000000000000"
 end
 
+local function RegisterGuardianOwner(guardianGuid, ownerGuid)
+    if not IsNonZeroGuid(guardianGuid) or not IsNonZeroGuid(ownerGuid) then return end
+    if not guardianOwnerCache[guardianGuid] then
+        if guardianOwnerCount >= MAX_GUARDIAN_CACHE then
+            WipeTable(guardianOwnerCache)
+            guardianOwnerCount = 0
+        end
+        guardianOwnerCount = guardianOwnerCount + 1
+    end
+    guardianOwnerCache[guardianGuid] = ownerGuid
+    guardianNegTime[guardianGuid] = nil
+end
+
 function CH:GetOwnerGUID(petGuid)
     if not IsNonZeroGuid(petGuid) then return nil end
     local owner = petOwnerCache[petGuid]
     if owner then return owner end
 
     local cached = guardianOwnerCache[petGuid]
-    if cached ~= nil then
-        if cached == false then return nil end
-        return cached
+    if cached then return cached end
+
+    local now = GetTime and GetTime() or 0
+    local negAt = guardianNegTime[petGuid]
+    if negAt and (now - negAt) < NEG_GUARDIAN_TTL then
+        return nil
     end
 
-    if CH.mods.nampower and type(GetUnitGUID) == "function" then
+    if CH.mods.classicapi and type(UnitOwnerGUID) == "function" then
+        local ok, oguid = pcall(UnitOwnerGUID, petGuid)
+        if ok and IsNonZeroGuid(oguid) then
+            owner = oguid
+        end
+    end
+    if not owner and CH.mods.nampower and type(GetUnitGUID) == "function" then
         local ok, oguid = pcall(GetUnitGUID, petGuid .. "owner")
         if ok and IsNonZeroGuid(oguid) then
             owner = oguid
@@ -211,13 +250,26 @@ function CH:GetOwnerGUID(petGuid)
         end
     end
 
-    if guardianOwnerCount >= MAX_GUARDIAN_CACHE then
-        guardianOwnerCache = {}
-        guardianOwnerCount = 0
+    if owner then
+        if guardianOwnerCount >= MAX_GUARDIAN_CACHE then
+            WipeTable(guardianOwnerCache)
+            guardianOwnerCount = 0
+        end
+        guardianOwnerCache[petGuid] = owner
+        guardianOwnerCount = guardianOwnerCount + 1
+        guardianNegTime[petGuid] = nil
+        return owner
     end
-    guardianOwnerCache[petGuid] = owner or false
-    guardianOwnerCount = guardianOwnerCount + 1
-    return owner
+
+    if guardianNegCount >= MAX_GUARDIAN_CACHE then
+        WipeTable(guardianNegTime)
+        guardianNegCount = 0
+    end
+    if not guardianNegTime[petGuid] then
+        guardianNegCount = guardianNegCount + 1
+    end
+    guardianNegTime[petGuid] = now
+    return nil
 end
 
 function CH:ResolveUnitName(guid)
@@ -236,7 +288,7 @@ function CH:ResolveUnitName(guid)
     end
     if name and name ~= "" and name ~= "Unknown" and name ~= UNKNOWNOBJECT then
         if guidNameCount >= MAX_GUID_CACHE then
-            guidNameCache = {}
+            WipeTable(guidNameCache)
             guidNameCount = 0
         end
         guidNameCache[guid] = name
@@ -245,6 +297,8 @@ function CH:ResolveUnitName(guid)
     end
     return nil
 end
+
+local spellInfoBuf = {}
 
 function CH:ResolveSpell(spellId)
     if not spellId or spellId == 0 then return nil end
@@ -266,7 +320,14 @@ function CH:ResolveSpell(spellId)
             icon = GetSpellIconTexture(iconId)
         end
     end
-    if (not name or name == "") and type(GetSpellInfo) == "function" then
+    if (not name or name == "" or not icon or icon == "") and CH.mods.classicapi and type(C_Spell) == "table" and type(C_Spell.GetSpellInfo) == "function" then
+        local info = C_Spell.GetSpellInfo(spellId, spellInfoBuf)
+        if info then
+            if not name or name == "" then name = info.name end
+            if not rank or rank == "" then rank = info.rank end
+            if not icon or icon == "" then icon = info.iconID end
+        end
+    elseif (not name or name == "") and type(GetSpellInfo) == "function" then
         local n, r, ic = GetSpellInfo(spellId)
         name = name or n
         rank = rank or r
@@ -275,7 +336,7 @@ function CH:ResolveSpell(spellId)
 
     if name and name ~= "" then
         if spellCacheCount >= MAX_SPELL_CACHE then
-            spellCache = {}
+            WipeTable(spellCache)
             spellCacheCount = 0
         end
         entry = { name = name, rank = rank or "", icon = icon }
@@ -287,14 +348,16 @@ function CH:ResolveSpell(spellId)
 end
 
 function CH:ClearCaches()
-    guidNameCache = {}
+    WipeTable(guidNameCache)
     guidNameCount = 0
-    guidUnitCache = {}
-    petOwnerCache = {}
+    WipeTable(guidUnitCache)
+    WipeTable(petOwnerCache)
     rosterCacheCount = 0
-    guardianOwnerCache = {}
+    WipeTable(guardianOwnerCache)
     guardianOwnerCount = 0
-    spellCache = {}
+    WipeTable(guardianNegTime)
+    guardianNegCount = 0
+    WipeTable(spellCache)
     spellCacheCount = 0
     self:RefreshRosterCache()
 end
@@ -326,22 +389,31 @@ local function Trace(msg)
 end
 
 local CORE_EVENTS = {
-    PLAYER_LOGIN          = true,
-    PLAYER_ENTERING_WORLD = true,
-    PARTY_MEMBERS_CHANGED = true,
-    RAID_ROSTER_UPDATE    = true,
-    UNIT_PET              = true,
-    UNIT_PET_GUID         = true,
+    PLAYER_LOGIN                    = true,
+    PLAYER_ENTERING_WORLD           = true,
+    PARTY_MEMBERS_CHANGED           = true,
+    RAID_ROSTER_UPDATE              = true,
+    UNIT_PET                        = true,
+    UNIT_PET_GUID                   = true,
+    INSTANCE_ENCOUNTER_ENGAGE_UNIT  = true,
 }
+
+local twtActive = false
+
+local function IsCoreEvent(ev)
+    if CORE_EVENTS[ev] then return true end
+    if ev == "COMBAT_LOG_EVENT_UNFILTERED" and CH.mods.classicapi then return true end
+    if ev == "UNIT_DIED" and CH.mods.nampower then return true end
+    if ev == "CHAT_MSG_ADDON" and twtActive then return true end
+    return false
+end
 
 local function SyncEventRegistration(ev)
     local list = eventListeners[ev]
-    if list and table.getn(list) > 0 then
+    if (list and table.getn(list) > 0) or IsCoreEvent(ev) then
         hubFrame:RegisterEvent(ev)
     else
-        if not CORE_EVENTS[ev] then
-            hubFrame:UnregisterEvent(ev)
-        end
+        hubFrame:UnregisterEvent(ev)
         eventListeners[ev] = nil
     end
 
@@ -350,6 +422,415 @@ local function SyncEventRegistration(ev)
         count = count + 1
     end
     CH.stats.registeredEvents = count
+end
+
+-------------------------------------------------------------------------
+-- Shared Single-Unpack CLEU Cache (24-arg buffer)
+-------------------------------------------------------------------------
+local cleuBuf = {}
+local cleuActive = false
+
+local function CaptureCurrentCLEU()
+    if type(CombatLogGetCurrentEventInfo) ~= "function" then
+        cleuActive = false
+        return false
+    end
+    cleuBuf[1], cleuBuf[2], cleuBuf[3], cleuBuf[4], cleuBuf[5], cleuBuf[6],
+    cleuBuf[7], cleuBuf[8], cleuBuf[9], cleuBuf[10], cleuBuf[11], cleuBuf[12],
+    cleuBuf[13], cleuBuf[14], cleuBuf[15], cleuBuf[16], cleuBuf[17], cleuBuf[18],
+    cleuBuf[19], cleuBuf[20], cleuBuf[21], cleuBuf[22], cleuBuf[23], cleuBuf[24] =
+        CombatLogGetCurrentEventInfo()
+    cleuActive = true
+    return true
+end
+
+local function GetCLEUCoreFields()
+    if not cleuActive then return nil, nil, nil end
+    if type(cleuBuf[1]) == "number" then
+        -- ClassicAPI 11-arg base: timestamp, subevent, hideCaster, srcGUID, ..., dstGUID
+        return cleuBuf[2], cleuBuf[4], cleuBuf[8]
+    elseif type(cleuBuf[1]) == "string" then
+        -- WeirdUtils dpslog 9-arg base: subevent, srcGUID, srcName, srcFlags, srcRaidFlags, dstGUID
+        return cleuBuf[1], cleuBuf[2], cleuBuf[6]
+    end
+    return nil, nil, nil
+end
+
+function CH:GetCurrentCLEU()
+    if cleuActive then
+        return cleuBuf[1], cleuBuf[2], cleuBuf[3], cleuBuf[4], cleuBuf[5], cleuBuf[6],
+            cleuBuf[7], cleuBuf[8], cleuBuf[9], cleuBuf[10], cleuBuf[11], cleuBuf[12],
+            cleuBuf[13], cleuBuf[14], cleuBuf[15], cleuBuf[16], cleuBuf[17], cleuBuf[18],
+            cleuBuf[19], cleuBuf[20], cleuBuf[21], cleuBuf[22], cleuBuf[23], cleuBuf[24]
+    end
+    if type(CombatLogGetCurrentEventInfo) == "function" then
+        return CombatLogGetCurrentEventInfo()
+    end
+    return nil
+end
+
+-------------------------------------------------------------------------
+-- Custom Internal Topic Bus (Vampify -> GreedMeter, TWT Bus, Encounters)
+-------------------------------------------------------------------------
+-- topicListeners[topic] = { { id=id, callback=fn, active=true, errorCount=0, lastErrorTime=0 }, ... }
+local topicListeners = {}
+
+function CH:SubscribeTopic(id, topic, callback)
+    if not id or not topic or type(callback) ~= "function" then return false end
+    self:UnsubscribeTopic(id, topic)
+    local list = topicListeners[topic]
+    local nextList = {}
+    if list then
+        local i
+        for i = 1, table.getn(list) do
+            nextList[i] = list[i]
+        end
+    end
+    table.insert(nextList, {
+        id            = id,
+        topic         = topic,
+        callback      = callback,
+        active        = true,
+        errorCount    = 0,
+        lastErrorTime = 0,
+    })
+    topicListeners[topic] = nextList
+    Trace("Subscribed topic: " .. tostring(id) .. " -> " .. tostring(topic))
+    return true
+end
+
+function CH:UnsubscribeTopic(id, topic)
+    if not id or not topic then return false end
+    local list = topicListeners[topic]
+    if not list then return false end
+    local nextList = {}
+    local removed = false
+    local i
+    for i = 1, table.getn(list) do
+        local sub = list[i]
+        if sub.id == id then
+            sub.active = false
+            removed = true
+        else
+            table.insert(nextList, sub)
+        end
+    end
+    if table.getn(nextList) > 0 then
+        topicListeners[topic] = nextList
+    else
+        topicListeners[topic] = nil
+    end
+    return removed
+end
+
+function CH:Publish(topic, a1, a2, a3, a4, a5, a6)
+    local list = topicListeners[topic]
+    if not list then return end
+    local n = table.getn(list)
+    local i
+    for i = 1, n do
+        local sub = list[i]
+        if sub and sub.active then
+            local ok, err = pcall(sub.callback, topic, a1, a2, a3, a4, a5, a6)
+            if not ok then
+                CH.stats.errors = CH.stats.errors + 1
+                sub.errorCount = (sub.errorCount or 0) + 1
+                local now = GetTime and GetTime() or 0
+                if DEFAULT_CHAT_FRAME and (sub.errorCount == 1 or (now - (sub.lastErrorTime or 0)) >= 10) then
+                    sub.lastErrorTime = now
+                    DEFAULT_CHAT_FRAME:AddMessage("|cffff4444CombatHub|r [topic:" .. tostring(topic) .. "/" .. tostring(sub.id) .. "] error #" .. tostring(sub.errorCount) .. ": " .. tostring(err))
+                end
+            end
+        end
+    end
+end
+
+-------------------------------------------------------------------------
+-- Boss Encounter Tracker (ClassicAPI INSTANCE_ENCOUNTER_ENGAGE_UNIT)
+-------------------------------------------------------------------------
+local encounterActive = false
+local encounterName = nil
+local encounterStartTime = 0
+local encounterFirstGuid = nil
+local encounterBossGuids = {}
+local encounterDeadGuids = {}
+local pendingEncounterEnd = false
+
+local encounterEndFrame = CreateFrame("Frame", "CombatHubEncounterEndFrame")
+encounterEndFrame:Hide()
+
+local function MarkBossDead(guid)
+    if not encounterActive or not IsNonZeroGuid(guid) then return end
+    if encounterBossGuids[guid] then
+        encounterDeadGuids[guid] = true
+    end
+end
+
+local function EndEncounter(forceWipe)
+    pendingEncounterEnd = false
+    encounterEndFrame:Hide()
+    if not encounterActive then return end
+    local endedName = encounterName
+    local isKill = false
+    if not forceWipe then
+        local total, dead = 0, 0
+        local g
+        for g in pairs(encounterBossGuids) do
+            total = total + 1
+            if encounterDeadGuids[g] then
+                dead = dead + 1
+            end
+        end
+        if total > 0 and dead == total then
+            isKill = true
+        end
+    end
+
+    encounterActive = false
+    encounterName = nil
+    encounterStartTime = 0
+    encounterFirstGuid = nil
+    WipeTable(encounterBossGuids)
+    WipeTable(encounterDeadGuids)
+
+    CH:Publish("ENCOUNTER_STATE", "END", endedName, isKill)
+end
+
+encounterEndFrame:SetScript("OnUpdate", function()
+    this:Hide()
+    if pendingEncounterEnd then
+        EndEncounter(false)
+    end
+end)
+
+local function SyncBossEncounter()
+    local anyBoss = false
+    local firstName, firstGuid
+    local i
+    for i = 1, 5 do
+        local unit = "boss" .. i
+        if UnitExists and UnitExists(unit) then
+            anyBoss = true
+            local g = ReadUnitGUID(unit)
+            if IsNonZeroGuid(g) then
+                encounterBossGuids[g] = true
+                if not firstGuid then firstGuid = g end
+            end
+            if not firstName then
+                local n = UnitName(unit)
+                if n and n ~= "" and n ~= "Unknown" and n ~= UNKNOWNOBJECT then
+                    firstName = n
+                end
+            end
+        end
+    end
+
+    if anyBoss then
+        pendingEncounterEnd = false
+        encounterEndFrame:Hide()
+        if not encounterActive then
+            encounterActive = true
+            encounterName = firstName or "Boss"
+            encounterStartTime = GetTime and GetTime() or 0
+            encounterFirstGuid = firstGuid
+            WipeTable(encounterDeadGuids)
+            CH:Publish("ENCOUNTER_STATE", "START", encounterName, encounterFirstGuid)
+        end
+    elseif encounterActive and not pendingEncounterEnd then
+        -- Defer 1 frame tick so UNIT_DIED queued in the same CombatLog::Queue calls MarkBossDead first.
+        pendingEncounterEnd = true
+        encounterEndFrame:Show()
+    end
+end
+
+function CH:GetEncounterState()
+    return encounterActive, encounterName, encounterStartTime, encounterFirstGuid
+end
+
+-------------------------------------------------------------------------
+-- Shared TWT Threat Bus (Turtle WoW build > 6000)
+-------------------------------------------------------------------------
+local TWT_POLL_INTERVAL = 0.5
+local twtConsumers = {}      -- [id] = { rows = N, tankMode = bool }
+local twtMaxRows = 0
+local twtWantTankMode = false
+local twtElapsed = 0
+local twtEntries = {}        -- reused entry pool for TWT_THREAT
+local twtTankEntries = {}    -- reused entry pool for TWT_TANK
+
+local function IsTurtleWoWBuild()
+    if type(GetBuildInfo) ~= "function" then return false end
+    local _, build = GetBuildInfo()
+    return (tonumber(build) or 0) > 6000
+end
+
+local twtPollFrame = CreateFrame("Frame", "CombatHubTWTPollFrame")
+twtPollFrame:Hide()
+
+local function SyncTWTState()
+    local maxR = 0
+    local wantTM = false
+    local _, info
+    for _, info in pairs(twtConsumers) do
+        if info and info.rows and info.rows > maxR then
+            maxR = info.rows
+        end
+        if info and info.tankMode then
+            wantTM = true
+        end
+    end
+    twtMaxRows = maxR
+    twtWantTankMode = wantTM
+    twtActive = (twtMaxRows > 0 and IsTurtleWoWBuild())
+
+    if twtActive then
+        twtElapsed = TWT_POLL_INTERVAL
+        twtPollFrame:Show()
+    else
+        twtPollFrame:Hide()
+    end
+    SyncEventRegistration("CHAT_MSG_ADDON")
+end
+
+function CH:SetTWTConsumer(id, maxRows, wantTankMode)
+    if not id then return false end
+    local rows = tonumber(maxRows) or 0
+    if rows <= 0 then
+        twtConsumers[id] = nil
+    else
+        twtConsumers[id] = {
+            rows     = math.floor(rows),
+            tankMode = wantTankMode and true or false,
+        }
+    end
+    SyncTWTState()
+    return twtActive
+end
+
+twtPollFrame:SetScript("OnUpdate", function()
+    if not twtActive then
+        this:Hide()
+        return
+    end
+    twtElapsed = twtElapsed + (arg1 or 0)
+    if twtElapsed < TWT_POLL_INTERVAL then return end
+    twtElapsed = 0
+
+    local channel
+    if GetNumRaidMembers and GetNumRaidMembers() > 0 then
+        channel = "RAID"
+    elseif GetNumPartyMembers and GetNumPartyMembers() > 0 then
+        channel = "PARTY"
+    else
+        return
+    end
+
+    if not UnitAffectingCombat or not UnitAffectingCombat("player") then return end
+    if not UnitExists or not UnitExists("target") then return end
+    if UnitIsDead and UnitIsDead("target") then return end
+    if not UnitCanAttack or not UnitCanAttack("player", "target") then return end
+    if not UnitAffectingCombat("target") then return end
+
+    local prefix = twtWantTankMode and "TWT_UDTSv4_TM" or "TWT_UDTSv4"
+    SendAddonMessage(prefix, "limit=" .. tostring(twtMaxRows), channel)
+end)
+
+local function ParseAndPublishTWT(rawMsg)
+    if type(rawMsg) ~= "string" then return end
+    local tStart = string.find(rawMsg, "TWTv4=", 1, true)
+    if not tStart then return end
+
+    local threatPart = rawMsg
+    local tankPart = nil
+    local hash = string.find(rawMsg, "#", tStart, true)
+    if hash then
+        threatPart = string.sub(rawMsg, tStart + 6, hash - 1)
+        tankPart = string.sub(rawMsg, hash + 1)
+    else
+        threatPart = string.sub(rawMsg, tStart + 6)
+    end
+
+    local count = 0
+    local pos = 1
+    local len = string.len(threatPart)
+    while pos <= len do
+        local semi = string.find(threatPart, ";", pos, true) or (len + 1)
+        if semi > pos then
+            local c1 = string.find(threatPart, ":", pos, true)
+            if c1 and c1 < semi then
+                local c2 = string.find(threatPart, ":", c1 + 1, true)
+                local c3 = c2 and c2 < semi and string.find(threatPart, ":", c2 + 1, true)
+                if c2 and c3 and c3 < semi then
+                    local c4 = string.find(threatPart, ":", c3 + 1, true)
+                    local player = string.sub(threatPart, pos, c1 - 1)
+                    if player ~= "" then
+                        local tankStr   = string.sub(threatPart, c1 + 1, c2 - 1)
+                        local threatStr = string.sub(threatPart, c2 + 1, c3 - 1)
+                        local percStr, meleeStr
+                        if c4 and c4 < semi then
+                            percStr  = string.sub(threatPart, c3 + 1, c4 - 1)
+                            meleeStr = string.sub(threatPart, c4 + 1, semi - 1)
+                        else
+                            percStr  = string.sub(threatPart, c3 + 1, semi - 1)
+                            meleeStr = "0"
+                        end
+                        count = count + 1
+                        local row = twtEntries[count]
+                        if not row then
+                            row = {}
+                            twtEntries[count] = row
+                        end
+                        row.name   = player
+                        row.tank   = (tankStr == "1")
+                        row.threat = tonumber(threatStr) or 0
+                        row.perc   = tonumber(percStr) or 0
+                        row.melee  = (meleeStr == "1")
+                    end
+                end
+            end
+        end
+        pos = semi + 1
+    end
+
+    CH:Publish("TWT_THREAT", twtEntries, count, rawMsg)
+
+    if tankPart then
+        local tmStart = string.find(tankPart, "TMTv1=", 1, true)
+        if tmStart then
+            local tData = string.sub(tankPart, tmStart + 6)
+            local tCount = 0
+            local tp = 1
+            local tlen = string.len(tData)
+            while tp <= tlen do
+                local semi = string.find(tData, ";", tp, true) or (tlen + 1)
+                if semi > tp then
+                    local c1 = string.find(tData, ":", tp, true)
+                    if c1 and c1 < semi then
+                        local c2 = string.find(tData, ":", c1 + 1, true)
+                        local c3 = c2 and c2 < semi and string.find(tData, ":", c2 + 1, true)
+                        if c2 and c3 and c3 < semi then
+                            local creature = string.sub(tData, tp, c1 - 1)
+                            local guid     = string.sub(tData, c1 + 1, c2 - 1)
+                            local secName  = string.sub(tData, c2 + 1, c3 - 1)
+                            local secPerc  = string.sub(tData, c3 + 1, semi - 1)
+                            tCount = tCount + 1
+                            local row = twtTankEntries[tCount]
+                            if not row then
+                                row = {}
+                                twtTankEntries[tCount] = row
+                            end
+                            row.creature     = creature
+                            row.guid         = guid
+                            row.secondPlayer = secName
+                            row.secondPerc   = tonumber(secPerc) or 0
+                        end
+                    end
+                end
+                tp = semi + 1
+            end
+            CH:Publish("TWT_TANK", twtTankEntries, tCount, rawMsg)
+        end
+    end
 end
 
 -- Helper: check if playerGUID (or optionally petGUID) matches any GUID field of the event.
@@ -361,8 +842,39 @@ local function MatchesSelfFilter(filter, ev, a1, a2, a3, a4)
     local me = playerGUID
     if not me then return true end
 
+    if ev == "SPELL_FAILED_SELF" or ev == "SPELL_DELAYED_SELF"
+        or ev == "BUFF_UPDATE_DURATION_SELF" or ev == "DEBUFF_UPDATE_DURATION_SELF" then
+        return true
+    end
+
     local g1, g2
-    if ev == "AURA_CAST_ON_SELF" or ev == "AURA_CAST_ON_OTHER" then
+    if ev == "COMBAT_LOG_EVENT_UNFILTERED" then
+        if cleuActive then
+            local _, srcG, dstG = GetCLEUCoreFields()
+            g1, g2 = srcG, dstG
+        elseif type(arg1) == "number" then
+            g1, g2 = arg4, arg8
+        elseif type(arg1) == "string" then
+            g1, g2 = arg2, arg6
+        elseif type(CombatLogGetCurrentEventInfo) == "function" then
+            local c1, c2, _, c4, _, c6, _, c8 = CombatLogGetCurrentEventInfo()
+            if type(c1) == "number" then
+                g1, g2 = c4, c8
+            elseif type(c1) == "string" then
+                g1, g2 = c2, c6
+            else
+                return true
+            end
+        else
+            return true
+        end
+    elseif ev == "SPELL_CAST_EVENT" then
+        g1, g2 = me, a4
+    elseif ev == "SPELL_CHANNEL_START" or ev == "SPELL_CHANNEL_UPDATE" then
+        g1, g2 = me, a2
+    elseif ev == "UNIT_DIED" then
+        g1, g2 = a1, nil
+    elseif ev == "AURA_CAST_ON_SELF" or ev == "AURA_CAST_ON_OTHER" then
         g1, g2 = a2, a3
     elseif ev == "SPELL_START_SELF" or ev == "SPELL_START_OTHER"
         or ev == "SPELL_GO_SELF" or ev == "SPELL_GO_OTHER" then
@@ -526,18 +1038,42 @@ hubFrame:SetScript("OnEvent", function()
         CH:RefreshRosterCache()
         if CH.mods.nampower then
             this:RegisterEvent("UNIT_PET_GUID")
+            this:RegisterEvent("UNIT_DIED")
+        end
+        if CH.mods.classicapi then
+            this:RegisterEvent("INSTANCE_ENCOUNTER_ENGAGE_UNIT")
+            this:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+            SyncBossEncounter()
+        end
+        if twtActive then
+            this:RegisterEvent("CHAT_MSG_ADDON")
         end
         deferFrame:Show()
         return
     end
 
-    if ev == "PLAYER_ENTERING_WORLD" or ev == "PARTY_MEMBERS_CHANGED" or ev == "RAID_ROSTER_UPDATE" then
+    if ev == "PLAYER_ENTERING_WORLD" then
+        if encounterActive then
+            EndEncounter(true)
+        end
         CH:RefreshRosterCache()
+        if CH.mods.classicapi then
+            SyncBossEncounter()
+        end
+    elseif ev == "PARTY_MEMBERS_CHANGED" or ev == "RAID_ROSTER_UPDATE" then
+        CH:RefreshRosterCache()
+    elseif ev == "INSTANCE_ENCOUNTER_ENGAGE_UNIT" then
+        SyncBossEncounter()
+    elseif ev == "UNIT_DIED" then
+        MarkBossDead(arg1)
+    elseif ev == "CHAT_MSG_ADDON" then
+        if twtActive and type(arg2) == "string" and string.find(arg2, "TWTv4=", 1, true) then
+            ParseAndPublishTWT(arg2)
+        end
     elseif ev == "UNIT_PET_GUID" then
         if arg2 == 1 or arg5 == 1 or not arg1 then
             CH:RefreshSelfGUIDs()
-        end
-        if type(arg7) == "number" and arg7 > 0 then
+        elseif type(arg7) == "number" and arg7 > 0 then
             local ownerG = ReadUnitGUID("raid" .. arg7)
             if ownerG then
                 CacheRosterUnit("raidpet" .. arg7, ownerG)
@@ -567,8 +1103,22 @@ hubFrame:SetScript("OnEvent", function()
         end
     end
 
+    if ev == "COMBAT_LOG_EVENT_UNFILTERED" then
+        if CaptureCurrentCLEU() then
+            local subev, srcG, dstG = GetCLEUCoreFields()
+            if subev == "SPELL_SUMMON" then
+                RegisterGuardianOwner(dstG, srcG)
+            elseif subev == "UNIT_DIED" then
+                MarkBossDead(dstG)
+            end
+        end
+    end
+
     local list = eventListeners[ev]
-    if not list then return end
+    if not list then
+        cleuActive = false
+        return
+    end
 
     local a1, a2, a3, a4, a5, a6, a7, a8, a9 = arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9
     local n = table.getn(list)
@@ -593,6 +1143,7 @@ hubFrame:SetScript("OnEvent", function()
             end
         end
     end
+    cleuActive = false
 end)
 
 -------------------------------------------------------------------------
@@ -603,6 +1154,8 @@ function CH:InvokeFrameOnEvent(targetFrame, handler, ev, a1, a2, a3, a4, a5, a6,
     local prevThis  = this
     local prevEvent = event
     local p1, p2, p3, p4, p5, p6, p7, p8, p9 = arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9
+    local p10, p11, p12, p13, p14, p15, p16, p17, p18, p19, p20, p21, p22, p23, p24 =
+        arg10, arg11, arg12, arg13, arg14, arg15, arg16, arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24
 
     this  = targetFrame
     event = ev
@@ -613,6 +1166,8 @@ function CH:InvokeFrameOnEvent(targetFrame, handler, ev, a1, a2, a3, a4, a5, a6,
     this  = prevThis
     event = prevEvent
     arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9 = p1, p2, p3, p4, p5, p6, p7, p8, p9
+    arg10, arg11, arg12, arg13, arg14, arg15, arg16, arg17, arg18, arg19, arg20, arg21, arg22, arg23, arg24 =
+        p10, p11, p12, p13, p14, p15, p16, p17, p18, p19, p20, p21, p22, p23, p24
 
     if not ok then
         error(err, 0)
@@ -622,13 +1177,114 @@ end
 -------------------------------------------------------------------------
 -- Slash Command: /combathub, /chub
 -------------------------------------------------------------------------
+local PERF_ADDONS = {
+    "CombatHub",
+    "KLHThreatMeter",
+    "GreedMeter",
+    "EavesDrop",
+    "vampify",
+}
+
+local function FormatNampowerVersion()
+    if not CH.mods.nampower or type(GetNampowerVersion) ~= "function" then return "false" end
+    local maj, min, pat = GetNampowerVersion()
+    if maj and min and pat then
+        return tostring(maj) .. "." .. tostring(min) .. "." .. tostring(pat)
+    end
+    return "true"
+end
+
+local function FormatClassicAPIVersion()
+    if not CH.mods.classicapi or type(CLASSIC_API_VERSION) ~= "number" then return "false" end
+    local v = CLASSIC_API_VERSION
+    if v >= 99990000 then return "dev" end
+    local maj = math.floor(v / 10000)
+    local min = math.floor(math.mod(v, 10000) / 100)
+    local pat = math.mod(v, 100)
+    return tostring(maj) .. "." .. tostring(min) .. "." .. tostring(pat)
+end
+
+function CH:PrintPerf()
+    if not DEFAULT_CHAT_FRAME then return end
+    local p = DEFAULT_CHAT_FRAME
+    local hasMem = (type(UpdateAddOnMemoryUsage) == "function" and type(GetAddOnMemoryUsage) == "function")
+    local hasProfiler = (type(C_AddOnProfiler) == "table" and type(C_AddOnProfiler.GetAddOnMetric) == "function")
+    if not hasMem and not hasProfiler then
+        p:AddMessage("|cff66ccffCombatHub|r: Profiling requires ClassicAPI (GetAddOnMemoryUsage / C_AddOnProfiler).")
+        return
+    end
+
+    if hasMem then
+        UpdateAddOnMemoryUsage()
+    end
+    local cpuEnabled = (not hasProfiler and GetCVar and GetCVar("scriptProfile") == "1" and type(UpdateAddOnCPUUsage) == "function" and type(GetAddOnCPUUsage) == "function")
+    if cpuEnabled then
+        UpdateAddOnCPUUsage()
+    end
+
+    local mRecent = (Enum and Enum.AddOnProfilerMetric and Enum.AddOnProfilerMetric.RecentAverageTime) or 1
+    local mEnc    = (Enum and Enum.AddOnProfilerMetric and Enum.AddOnProfilerMetric.EncounterAverageTime) or 2
+    local mPeak   = (Enum and Enum.AddOnProfilerMetric and Enum.AddOnProfilerMetric.PeakTime) or 4
+    local mOver5  = (Enum and Enum.AddOnProfilerMetric and Enum.AddOnProfilerMetric.CountTimeOver5Ms) or 6
+
+    p:AddMessage("|cff66ccffCombatHub v" .. CH.VERSION .. "|r Performance:")
+    local getCanonicalName = (type(C_AddOns) == "table" and type(C_AddOns.GetAddOnName) == "function") and C_AddOns.GetAddOnName or nil
+    local i
+    for i = 1, table.getn(PERF_ADDONS) do
+        local name = PERF_ADDONS[i]
+        if getCanonicalName then
+            local ok, canonical = pcall(getCanonicalName, name)
+            if ok and type(canonical) == "string" and canonical ~= "" then
+                name = canonical
+            end
+        end
+        local loaded = (IsAddOnLoaded and IsAddOnLoaded(name))
+        if not loaded and name == "vampify" and IsAddOnLoaded and IsAddOnLoaded("Vampify") then
+            name = "Vampify"
+            loaded = true
+        end
+        if loaded then
+            local line = "  " .. name .. ":"
+            if hasMem then
+                local mem = GetAddOnMemoryUsage(name) or 0
+                line = line .. " |cffffff00" .. string.format("%.1f KB", mem) .. "|r"
+            end
+            if hasProfiler then
+                local avg   = C_AddOnProfiler.GetAddOnMetric(name, mRecent) or 0
+                local enc   = C_AddOnProfiler.GetAddOnMetric(name, mEnc) or 0
+                local peak  = C_AddOnProfiler.GetAddOnMetric(name, mPeak) or 0
+                local over5 = C_AddOnProfiler.GetAddOnMetric(name, mOver5) or 0
+                line = line .. " | Avg |cff33ff33" .. string.format("%.2fms", avg)
+                    .. "|r | Enc |cff66ccff" .. string.format("%.2fms", enc)
+                    .. "|r | Peak |cffffcc00" .. string.format("%.2fms", peak)
+                    .. "|r | >5ms: " .. tostring(over5)
+            elseif cpuEnabled then
+                local cpu = GetAddOnCPUUsage(name) or 0
+                line = line .. " | |cff33ff33" .. string.format("%.2f ms", cpu) .. "|r"
+            end
+            p:AddMessage(line)
+        else
+            p:AddMessage("  " .. name .. ": |cff888888not loaded|r")
+        end
+    end
+
+    if not hasProfiler then
+        if cpuEnabled and type(GetFrameCPUUsage) == "function" then
+            local ms, calls = GetFrameCPUUsage(hubFrame, false)
+            p:AddMessage("  CombatHubFrame: |cff33ff33" .. string.format("%.2f ms", ms or 0) .. "|r (" .. tostring(calls or 0) .. " calls)")
+        elseif not cpuEnabled then
+            p:AddMessage("  CPU profiling is OFF (run |cffffff00/console scriptProfile 1|r then |cffffff00/reload|r to measure ms).")
+        end
+    end
+end
+
 function CH:PrintStatus()
     if not DEFAULT_CHAT_FRAME then return end
     local p = DEFAULT_CHAT_FRAME
     p:AddMessage("|cff66ccffCombatHub v" .. CH.VERSION .. "|r Status:")
-    p:AddMessage("  Mods: Nampower=" .. tostring(CH.mods.nampower)
+    p:AddMessage("  Mods: Nampower=" .. FormatNampowerVersion()
         .. ", SuperWoW=" .. tostring(CH.mods.superwow)
-        .. ", ClassicAPI=" .. tostring(CH.mods.classicapi)
+        .. ", ClassicAPI=" .. FormatClassicAPIVersion()
         .. ", DPSLog=" .. tostring(CH.mods.dpslog))
     p:AddMessage("  Active hub events: |cffffff00" .. tostring(CH.stats.registeredEvents)
         .. "|r | Dispatched: |cff33ff33" .. tostring(CH.stats.dispatched)
@@ -669,6 +1325,8 @@ SlashCmdList["COMBATHUB"] = function(msg)
         if DEFAULT_CHAT_FRAME then
             DEFAULT_CHAT_FRAME:AddMessage("|cff66ccffCombatHub|r: GUID and Spell caches cleared.")
         end
+    elseif cmd == "perf" then
+        CH:PrintPerf()
     else
         CH:PrintStatus()
     end

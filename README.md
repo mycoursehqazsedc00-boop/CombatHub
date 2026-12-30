@@ -8,7 +8,7 @@ Shared combat event dispatcher, GUID/spell cache, and adapter coordinator for Va
 |---|---|---|
 | **Nampower** (`GetNampowerVersion`) | Primary structured combat events (`SPELL_DAMAGE_EVENT_*`, `AUTO_ATTACK_*`, `SPELL_HEAL_*`, `UNIT_PET_GUID`, etc.) and spell/GUID resolution | Optional |
 | **SuperWoW** (`SUPERWOW_VERSION`) | `UNIT_CASTEVENT`, `SpellInfo`, and GUID fallback via `UnitExists` | Optional |
-| **ClassicAPI** (`CLASSIC_API_VERSION`) | `COMBAT_LOG_EVENT_UNFILTERED` support | Optional |
+| **ClassicAPI** (`CLASSIC_API_VERSION`) | `COMBAT_LOG_EVENT_UNFILTERED` single-unpack cache (`GetCurrentCLEU`), `UnitNameFromGUID`, `UnitOwnerGUID`, zero-alloc `C_Spell.GetSpellInfo`, `INSTANCE_ENCOUNTER_ENGAGE_UNIT` boss tracker, and `/chub perf` (`C_AddOnProfiler` / `GetAddOnMemoryUsage`) | Optional |
 | **WeirdUtils (`dpslog`)** (`GetWeirdUtilsVersion("dpslog")`) | `COMBAT_LOG_EVENT_UNFILTERED` support | Optional |
 
 ## Supported Addons
@@ -31,7 +31,12 @@ Shared combat event dispatcher, GUID/spell cache, and adapter coordinator for Va
 - **Filtered Dispatch:** Drops non-self/non-pet events (`*_OTHER`) at the hub before invoking consumer handlers (`EavesDrop`, `KLHThreatMeter`, `vampify`).
 - **Shared Roster, Pet-Owner & Spell Caches:** Pre-populates `GUID -> name`, `GUID -> unitToken` (`GetUnitToken`), and `petGUID -> ownerGUID` (`GetOwnerGUID`, including temporary item/spell guardian fallback via `<guid>owner` with bounded negative caching) on roster changes (`PARTY_MEMBERS_CHANGED`, `RAID_ROSTER_UPDATE`, `PLAYER_ENTERING_WORLD`), alongside bounded GUID (`800`) and spell (`600`) caches (`ResolveUnitName`, `ResolveSpell`). Supports `"self"`, `"self_or_pet"`, and `"self_pet_or_guardian"` filter policies.
 - **Zero-Touch Fallback:** If `CombatHub` is disabled or removed, all supported addons automatically run their original event listeners unchanged.
+- **Single-Unpack CLEU Cache (`GetCurrentCLEU`) & `SPELL_SUMMON` Registry:** Calls `CombatLogGetCurrentEventInfo()` once per `COMBAT_LOG_EVENT_UNFILTERED` tick into a 24-slot buffer (auto-detecting 11-arg ClassicAPI vs 9-arg `dpslog` layouts) shared across subscribers, and immediately maps `destGUID -> sourceGUID` on `SPELL_SUMMON`.
+- **Internal Topic Bus (`Publish` / `SubscribeTopic` / `UnsubscribeTopic`):** Fault-isolated pub/sub channel for cross-addon features (Vampirism healing bridge, shared TWT threat bus, encounter state).
+- **Shared TWT Threat Bus (`SetTWTConsumer` & `"TWT_THREAT"` / `"TWT_TANK"` topics):** On Turtle WoW (build `> 6000`), coordinates `SendAddonMessage("TWT_UDTSv4"` / `"TWT_UDTSv4_TM"`, `"limit=N"`, channel) every `0.5s` across consumers (`KLHThreatMeter`, `GreedMeter`), parses `TWTv4=` and `#TMTv1=` once using pooled entry tables, and publishes structured tables to subscribers.
+- **Boss Encounter Tracker (`GetEncounterState` & `"ENCOUNTER_STATE"` topic):** Uses ClassicAPI's `INSTANCE_ENCOUNTER_ENGAGE_UNIT` + `boss1..boss5` tokens (with 1-frame deferred `EndEncounter` so same-tick `UNIT_DIED` updates `isKill`) to publish exact `"START"` and `"END"` signals without requiring `damageMeterEnabled` or combat-log file writing.
 - **Slash Commands:**
-  - `/chub` or `/combathub` — Show active mods, hub event count, dispatched/filtered/error counts, cache sizes (GUID, Roster, Spell), and connected subscribers.
+  - `/chub` or `/combathub` — Show detected mod versions, hub event count, dispatched/filtered/error counts, cache sizes (GUID, Roster, Spell), and connected subscribers.
+  - `/chub perf` — Show Lua memory (KB) and always-on CPU metrics (`Avg`, `Enc`, `Peak`, `>5ms` via `C_AddOnProfiler`, or `GetAddOnCPUUsage` fallback) for `CombatHub` and supported addons (requires ClassicAPI).
   - `/chub trace` — Toggle debug trace logging.
   - `/chub clear` — Clear GUID, roster, and spell caches and refresh roster/self/pet GUIDs.
